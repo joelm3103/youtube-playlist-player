@@ -1,0 +1,11 @@
+# personal library data
+playlists.json
+
+# python
+__pycache__/
+*.pyc
+
+# local process artifacts
+implementation_plan.md
+task.md
+.hermes/
