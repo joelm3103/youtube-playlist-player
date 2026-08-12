@@ -1,5 +1,6 @@
 # personal library data
 playlists.json
+now_playing.m3u
 
 # python
 __pycache__/
@@ -8,4 +9,8 @@ __pycache__/
 # local process artifacts
 implementation_plan.md
 task.md
+_*.py
+_test_log.txt
+_test_stdout.txt
+_diag.txt
 .hermes/

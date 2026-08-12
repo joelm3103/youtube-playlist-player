@@ -25,10 +25,13 @@ construction.
   endless mix you get from `&list=RD...` links). No link needed.
 - **Paste any link** — radio mixes (`watch?v=...&list=RD...`), regular
   playlists (`playlist?list=...`), or a single video.
+- **Now Playing panel** — the full song list is shown while playing;
+  double-click any song to jump to it, or use ⏮ / ⏭ / ⏸. Highlight follows
+  the current song automatically (mpv JSON IPC).
 - **Auto-advance** — mpv plays song after song without stopping.
 - **🎵 Audio-only mode** (default) — lightest, perfect for music.
-- **🔁 Loop** — repeats the playlist forever (endless radio).
-- **🔀 Shuffle** — random order.
+- **🔁 Loop** — repeats the playlist forever (endless radio), toggleable live.
+- **🔀 Shuffle** — random order (applied when playback starts).
 - **⏹ Stop** — kills playback instantly.
 - **Library** — saved playlists persist in `playlists.json`.
 - **🌐 Open in Browser** — fallback when you want the web player.
@@ -58,10 +61,14 @@ Desktop after first setup).
 ## How it works
 
 1. You type a song name (or paste a link) in the GUI.
-2. `yt-dlp` resolves it: `ytsearch1:<query>` → top video → radio URL
-   `https://www.youtube.com/watch?v=<id>&list=RD<id>`.
-3. The URL is handed to `mpv`, which streams and plays the whole playlist in
-   sequence — auto-advancing natively.
+2. `yt-dlp` resolves the full track list: `ytsearch1:<query>` → top video →
+   radio URL `https://www.youtube.com/watch?v=<id>&list=RD<id>`, then the
+   playlist is expanded to individual tracks (cached per session).
+3. The tracks are handed to `mpv` (via a playlist file), which streams and
+   auto-advances natively — gapless, no gaps between songs.
+4. The GUI controls mpv over **JSON IPC** (Windows named pipe, pure ctypes —
+   no extra dependencies): current-track highlight, jump-to-track, next/prev,
+   pause, loop toggle. IPC runs on a worker thread so the UI never blocks.
 
 mpv is located automatically (PATH first, then `~/scoop/apps/mpv/current/`).
 yt-dlp is used via `python -m yt_dlp` when available, with the `yt-dlp`
@@ -72,6 +79,7 @@ binary as fallback.
 ```
 youtube_player.py   ← the whole app (single file)
 playlists.json      ← your saved library (auto-created, git-ignored)
+now_playing.m3u     ← temp playlist for the current session (git-ignored)
 YouTube Player.bat  ← launcher (copy to Desktop)
 ```
 
