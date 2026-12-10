@@ -21,7 +21,6 @@ import uuid
 import json
 import os
 import queue
-import random
 import shutil
 import subprocess
 import sys
@@ -318,7 +317,7 @@ class Mpc:
             return bool(ok)
 
     def watch_playback(self):
-        for index, name in enumerate(("playlist-pos", "time-pos", "duration",
+        for index, name in enumerate(("playlist", "time-pos", "duration",
                                        "seekable", "pause", "media-title")):
             self.send(["observe_property", index, name])
 
@@ -404,6 +403,8 @@ class PlayerApp:
         self._play_gen = 0
         self._polling = False
         self._track_pos = None
+        self._queue_ids = ()
+        self._shuffle_sent = False
         self._duration = 0
         self._seekable = self._dragging = False
         self._seek_pending_until = 0
@@ -530,6 +531,7 @@ class PlayerApp:
             control.pack(side="left", padx=3)
             if caption == "Play":
                 self.pause_btn = control
+                control.configure(width=8)
 
         options = tk.Frame(player, bg=player["bg"])
         options.pack(fill="x", pady=(0, 2))
@@ -636,7 +638,29 @@ class PlayerApp:
             self._set_status("Video setting applies the next time you start a playlist.")
 
     def _on_shuffle_toggle(self):
-        self._set_status("Shuffle setting applies the next time you start a playlist.")
+        if not self._queue_ids:
+            return
+        enabled = bool(self.shuffle.get())
+        if enabled != self._shuffle_sent and self.mpc and self.mpc.connected:
+            self._shuffle_sent = enabled
+            self._ipc(lambda m: self._apply_shuffle(m, enabled))
+
+    @staticmethod
+    def _apply_shuffle(mpc, enabled):
+        if not enabled:
+            mpc.send(["playlist-unshuffle"])
+            return
+        result = mpc.cmd(["playlist-shuffle"])
+        if not result or result[1] != "success":
+            return
+        # Keep the playing item first so no shuffled tracks are stranded before it.
+        result = mpc.cmd(["get_property", "playlist"])
+        if result and result[1] == "success":
+            for index, entry in enumerate(result[0] or []):
+                if entry.get("current"):
+                    if index:
+                        mpc.send(["playlist-move", index, 0])
+                    break
 
     def _load_cover(self, gen, pos, video_id):
         if Image is None or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
@@ -674,9 +698,23 @@ class PlayerApp:
         self.track_detail.config(text=track.get("artist") or f"Track {pos+1} of {len(self.now_playing)}")
 
     def _sync_player(self, state):
-        self._show_track(state.get("playlist-pos"), state)
-        self.paused = bool(state.get("pause"))
-        self.pause_btn.config(text="Play" if self.paused else "Pause")
+        playlist = state.get("playlist") or []
+        if not self._queue_ids and playlist and len(playlist) == len(self.now_playing):
+            ids = tuple(entry.get("id") for entry in playlist)
+            if None not in ids and len(set(ids)) == len(ids):
+                # Bind each display row to its original mpv entry before any shuffle.
+                self._queue_ids = ids
+                self._on_shuffle_toggle()
+        active = next((entry for entry in playlist if entry.get("playing")), None)
+        if active is None:
+            active = next((entry for entry in playlist if entry.get("current")), None)
+        if active and active.get("id") in self._queue_ids:
+            self._show_track(self._queue_ids.index(active["id"]), state)
+
+        paused = state.get("pause")
+        if isinstance(paused, bool):
+            self.paused = paused
+            self.pause_btn.config(text="Resume" if paused else "Pause", state="normal")
         duration, elapsed = state.get("duration"), state.get("time-pos")
         available = isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0
         self._duration = duration if available else 0
@@ -693,6 +731,8 @@ class PlayerApp:
         self._seekable = self._dragging = False
         self._seek_pending_until = 0
         self._track_pos = None
+        self._queue_ids = ()
+        self._shuffle_sent = False
         self._cover_image = None
         self.cover.config(image="", text="\u266b")
         self.track_title.config(text="Nothing playing")
@@ -701,7 +741,7 @@ class PlayerApp:
         self.seek.set(0)
         self.elapsed.config(text="0:00")
         self.duration.config(text="–:––")
-        self.pause_btn.config(text="Play")
+        self.pause_btn.config(text="Play", state="normal")
         self._update_np_list()
 
 
@@ -766,15 +806,12 @@ class PlayerApp:
         self.stopping = False
         self._play_gen += 1
         gen = self._play_gen
-        shuffle = self.shuffle.get()
         self._set_status("Building the queue\u2026 Large mixes can take a moment.")
-        self._bg(lambda: self._prepare_play(url, name, gen, shuffle))
+        self._bg(lambda: self._prepare_play(url, name, gen))
 
-    def _prepare_play(self, url, name, gen, shuffle):
+    def _prepare_play(self, url, name, gen):
         try:
             entries = list(playlist_entries(url))
-            if shuffle:
-                random.shuffle(entries)
             if gen == self._play_gen:
                 self.msg_q.put(("ready", (entries, name, gen)))
         except Exception as e:
@@ -805,6 +842,7 @@ class PlayerApp:
             f"--input-ipc-server={pipe}",
             f"--playlist={m3u}",
             "--no-resume-playback",
+            "--no-shuffle",
             "--quiet",
             "--term-playing-msg=now-playing:${media-title}",
         ]
@@ -822,7 +860,7 @@ class PlayerApp:
             return
         self.stopping = False
         self.paused = False
-        self.pause_btn.config(text="Pause")
+        self.pause_btn.config(text="Loading...", state="disabled")
         self._update_np_list()
         self._set_status(f"Playing: {name} ({len(entries)} tracks)")
         threading.Thread(target=self._connect_ipc, args=(pipe, gen), daemon=True).start()
@@ -862,12 +900,20 @@ class PlayerApp:
             self.jump_to(sel[0])
 
     def jump_to(self, idx):
-        if not (self.mpc and self.mpc.connected):
+        if not 0 <= idx < len(self._queue_ids):
             return
-        self._ipc(lambda m: m and m.connected and m.send(["set_property", "playlist-pos", idx]))
-        self.npbox.selection_clear(0, "end")
-        self.npbox.selection_set(idx)
-        self.npbox.see(idx)
+        entry_id = self._queue_ids[idx]
+
+        def play_entry(mpc):
+            # Resolve the selected ID after any queued shuffle command has run.
+            result = mpc.cmd(["get_property", "playlist"])
+            if result and result[1] == "success":
+                for index, entry in enumerate(result[0] or []):
+                    if entry.get("id") == entry_id:
+                        mpc.send(["set_property", "playlist-pos", index])
+                        break
+
+        self._ipc(play_entry)
 
     # --- ipc worker: semua perintah mpv lewat thread ini (UI tidak pernah block)
     def _ipc_worker(self):
