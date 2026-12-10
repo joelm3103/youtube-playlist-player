@@ -77,12 +77,12 @@ YTDLP = _ytdlp_cmd()
 # --- yt-dlp helpers -------------------------------------------------------
 def ytdlp_json(args):
     if not YTDLP:
-        raise RuntimeError("yt-dlp tidak ditemukan. Install dulu: pip install yt-dlp")
+        raise RuntimeError("yt-dlp could not be found. Start the app using its launcher.")
     cmd = YTDLP + ["-J", "--flat-playlist", "--no-warnings", "--no-colors"] + args
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         err = (r.stderr or r.stdout or "").strip()
-        raise RuntimeError(err[-400:] or "yt-dlp gagal")
+        raise RuntimeError(err[-400:] or "Could not load results from YouTube.")
     return json.loads(r.stdout)
 
 
@@ -91,7 +91,7 @@ def search_radio(query):
     data = ytdlp_json(["ytsearch1:" + query])
     entries = data.get("entries") or []
     if not entries:
-        raise RuntimeError(f"Tidak ada hasil untuk: {query}")
+        raise RuntimeError(f"No YouTube results found for: {query}")
     vid = entries[0].get("id")
     title = entries[0].get("title") or query
     url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}"
@@ -333,7 +333,7 @@ class PlayerApp:
         self._build_ui()
         self.refresh_list()
         self.entry.focus_set()
-        self._set_status("Siap. Ketik lagu/artis, atau tempel link YouTube.")
+        self._set_status("Ready. Enter a song or artist, or paste a YouTube link.")
         self.root.after(200, self._drain)
 
     # --- UI ---------------------------------------------------------------
@@ -356,7 +356,7 @@ class PlayerApp:
 
         hint = tk.Label(
             self.root, bg=BG, fg=MUT, font=("Segoe UI", 9), anchor="w",
-            text="Ketik nama lagu/artis \u2192 radio otomatis. Atau tempel link YouTube.",
+            text="Enter a song or artist and click Radio, or paste a YouTube link.",
         )
         hint.pack(fill="x", padx=14, pady=(0, 8))
 
@@ -416,13 +416,13 @@ class PlayerApp:
                 width=w, font=("Segoe UI", 10), cursor="hand2",
             )
 
-        mk_btn("\u25b6 Putar", self.play_selected, 7).pack(side="left", padx=(0, 4))
-        self.pause_btn = mk_btn("\u23f8 Jeda", self.toggle_pause, 7)
+        mk_btn("\u25b6 Play", self.play_selected, 7).pack(side="left", padx=(0, 4))
+        self.pause_btn = mk_btn("\u23f8 Pause", self.toggle_pause, 7)
         self.pause_btn.pack(side="left", padx=4)
         mk_btn("\u23ee Prev", self.prev_track, 7).pack(side="left", padx=4)
         mk_btn("\u23ed Next", self.next_track, 7).pack(side="left", padx=4)
         mk_btn("\u23f9 Stop", self.stop, 7).pack(side="left", padx=4)
-        mk_btn("\u274c Hapus", self.remove_selected, 7).pack(side="left", padx=4)
+        mk_btn("\u274c Remove", self.remove_selected, 7).pack(side="left", padx=4)
         mk_btn("\U0001f310 Browser", self.open_browser, 8).pack(side="left", padx=4)
 
         tk.Checkbutton(
@@ -431,12 +431,12 @@ class PlayerApp:
             font=("Segoe UI", 9), cursor="hand2",
         ).pack(side="right", padx=2)
         tk.Checkbutton(
-            ctl, text="\u21ba Ulang", variable=self.loop, bg=BG, fg=FG,
+            ctl, text="\u21ba Repeat", variable=self.loop, bg=BG, fg=FG,
             selectcolor=BG2, activebackground=BG, activeforeground=FG,
             font=("Segoe UI", 9), cursor="hand2", command=self._on_loop_toggle,
         ).pack(side="right", padx=2)
         tk.Checkbutton(
-            ctl, text="\U0001f500 Acak", variable=self.shuffle, bg=BG, fg=FG,
+            ctl, text="\U0001f500 Shuffle", variable=self.shuffle, bg=BG, fg=FG,
             selectcolor=BG2, activebackground=BG, activeforeground=FG,
             font=("Segoe UI", 9), cursor="hand2",
         ).pack(side="right", padx=2)
@@ -451,7 +451,7 @@ class PlayerApp:
     def refresh_list(self):
         self.listbox.delete(0, "end")
         if not self.items:
-            self.listbox.insert("end", "  (kosong - ketik lagu di atas untuk mulai)")
+            self.listbox.insert("end", "  (No saved playlists. Use Radio to get started.)")
         for it in self.items:
             self.listbox.insert("end", f"{it['name']}   ({it['kind']})")
 
@@ -478,7 +478,7 @@ class PlayerApp:
         raw = self.entry.get().strip()
         if not raw:
             return
-        self._set_status("Mencari\u2026")
+        self._set_status("Searching YouTube\u2026")
         self._bg(lambda: self._resolve(raw))
 
     def _resolve(self, raw):
@@ -509,7 +509,7 @@ class PlayerApp:
         self._play_gen += 1
         gen = self._play_gen
         shuffle = self.shuffle.get()
-        self._set_status("Menyiapkan daftar lagu\u2026 (radio besar butuh beberapa detik)")
+        self._set_status("Building the queue\u2026 Large mixes can take a moment.")
         self._bg(lambda: self._prepare_play(url, name, gen, shuffle))
 
     def _prepare_play(self, url, name, gen, shuffle):
@@ -558,13 +558,13 @@ class PlayerApp:
             )
         except Exception as e:
             self.proc = None
-            self._set_status(f"Gagal menjalankan mpv: {e}")
+            self._set_status(f"Could not start the audio player: {e}")
             return
         self.stopping = False
         self.paused = False
-        self.pause_btn.config(text="\u23f8 Jeda")
+        self.pause_btn.config(text="\u23f8 Pause")
         self._update_np_list()
-        self._set_status(f"Memutar: {name} ({len(entries)} lagu)")
+        self._set_status(f"Playing: {name} ({len(entries)} tracks)")
         threading.Thread(target=self._connect_ipc, args=(pipe, gen), daemon=True).start()
         threading.Thread(target=self._read_proc, args=(self.proc, gen), daemon=True).start()
         self._schedule_poll()
@@ -577,7 +577,7 @@ class PlayerApp:
         elif not ok:
             self.msg_q.put((
                 "status",
-                "Mode sederhana: kontrol lagu nonaktif (IPC gagal), playback tetap jalan.",
+                "Playback is still running, but track controls are unavailable.",
             ))
         else:
             mpc.close()
@@ -591,7 +591,7 @@ class PlayerApp:
             return
         self.paused = not self.paused
         self._ipc(lambda m: m and m.connected and m.send(["set_property", "pause", self.paused]))
-        self.pause_btn.config(text="\u25b6 Lanjut" if self.paused else "\u23f8 Jeda")
+        self.pause_btn.config(text="\u25b6 Resume" if self.paused else "\u23f8 Pause")
 
     def prev_track(self):
         self._ipc(lambda m: m and m.connected and m.send(["playlist-prev"]))
@@ -643,10 +643,10 @@ class PlayerApp:
         if mpc is not None:
             mpc.close()
         self.paused = False
-        self.pause_btn.config(text="\u23f8 Jeda")
+        self.pause_btn.config(text="\u23f8 Pause")
         self.now_playing = []
         self._update_np_list()
-        self._set_status("Berhenti.")
+        self._set_status("Stopped.")
 
     def remove_selected(self):
         sel = self.listbox.curselection()
@@ -657,7 +657,7 @@ class PlayerApp:
             return
         it = self.items[idx]
         if not messagebox.askyesno(
-            "YouTube Player", f"Hapus '{it['name']}' dari library?",
+            "YouTube Player", f"Remove '{it['name']}' from your library?",
             parent=self.root,
         ):
             return
@@ -678,7 +678,7 @@ class PlayerApp:
     def _update_np_list(self):
         self.npbox.delete(0, "end")
         if not self.now_playing:
-            self.npbox.insert("end", "  (belum ada - pilih library lalu Putar)")
+            self.npbox.insert("end", "  (Nothing playing. Choose a library entry and click Play.)")
         for i, e in enumerate(self.now_playing):
             self.npbox.insert("end", f"{i+1}. {e['title']}")
 
@@ -717,8 +717,8 @@ class PlayerApp:
         self.now_playing = []
         self._update_np_list()
         self.paused = False
-        self.pause_btn.config(text="\u23f8 Jeda")
-        self._set_status("Playback selesai.")
+        self.pause_btn.config(text="\u23f8 Pause")
+        self._set_status("Playback finished.")
 
     # --- mpv reader / queue ----------------------------------------------
     def _read_proc(self, proc, gen):
@@ -733,7 +733,7 @@ class PlayerApp:
                 line = line.strip()
                 if line.startswith("now-playing:"):
                     title = line[len("now-playing:"):].strip()
-                    self.msg_q.put(("status", "Memutar: " + title))
+                    self.msg_q.put(("status", "Playing: " + title))
             if debug_f is not None:
                 debug_f.close()
         except Exception:
@@ -759,7 +759,7 @@ class PlayerApp:
                     pos = payload
                     if pos is not None and self.now_playing and 0 <= pos < len(self.now_playing):
                         title = self.now_playing[pos].get("title") or f"Track {pos+1}"
-                        self._set_status(f"Memutar: {title} ({pos+1}/{len(self.now_playing)})")
+                        self._set_status(f"Playing: {title} ({pos+1}/{len(self.now_playing)})")
                         self.npbox.selection_clear(0, "end")
                         self.npbox.selection_set(pos)
                         self.npbox.see(pos)
@@ -790,14 +790,14 @@ def main():
     if MPV is None:
         messagebox.showwarning(
             "YouTube Player",
-            "mpv tidak ditemukan.\nInstall: scoop install mpv\n"
-            "Lalu jalankan ulang aplikasi.",
+            "mpv could not be found.\nStart the app using its launcher.\n"
+            "If this continues, check that the setup is complete.",
             parent=root,
         )
     if YTDLP is None:
         messagebox.showwarning(
             "YouTube Player",
-            "yt-dlp tidak ditemukan.\nInstall: pip install yt-dlp",
+            "yt-dlp could not be found.\nStart the app using its launcher.",
             parent=root,
         )
     PlayerApp(root)
