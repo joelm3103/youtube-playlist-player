@@ -93,3 +93,7 @@ Start Radio with a song, artist, or YouTube link. The timeline shows elapsed tim
 and duration; click or drag to seek, or use the arrow keys when the timeline is
 focused. Double-click a track in Up Next to play it. Audio-only is the default.
 Enable **Video next play** before starting a playlist if you want mpv video.
+
+The main control shows **Play** when idle, **Pause** while playing, and
+**Resume** when paused. **Shuffle** applies to the current playlist without
+rearranging the Up Next list. Turn it off to return to the original play order.
