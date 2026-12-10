@@ -1,3 +1,4 @@
 # YouTube playlist resolution. The media engine (mpv) is not a pip package:
 #   Windows: scoop install mpv    |    macOS: brew install mpv    |    Linux: apt install mpv
 yt-dlp>=2025.1.1
+Pillow>=12.2,<13  # Track thumbnails

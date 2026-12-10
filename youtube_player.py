@@ -13,6 +13,11 @@ Usage:
 """
 
 import ctypes
+import io
+import math
+import re
+import urllib.request
+import uuid
 import json
 import os
 import queue
@@ -31,15 +36,20 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+try:
+    from PIL import Image, ImageOps, ImageTk
+except ImportError:
+    Image = ImageOps = ImageTk = None
+
 APP_DIR = Path(__file__).resolve().parent
 LIBRARY_FILE = APP_DIR / "playlists.json"
 
 # --- theme ----------------------------------------------------------------
-BG = "#14181d"
-BG2 = "#1d232b"
-FG = "#e8eaed"
-MUT = "#9aa4af"
-ACC = "#f97316"
+BG = "#080e19"
+BG2 = "#141f32"
+FG = "#edf4ff"
+MUT = "#a1b2c9"
+ACC = "#50c9ee"
 
 
 # --- tool discovery -------------------------------------------------------
@@ -127,10 +137,14 @@ def playlist_entries(url):
                 )
                 if not u:
                     continue
-                out.append({"title": e.get("title") or f"Track {i+1}", "url": u})
+                out.append({"title": e.get("title") or f"Track {i+1}", "url": u,
+                            "id": e.get("id"), "artist": e.get("artist") or e.get("channel")
+                            or e.get("uploader")})
             entries = out if out else [{"title": data.get("title") or "Video", "url": url}]
         else:
-            entries = [{"title": data.get("title") or "Video", "url": url}]
+            entries = [{"title": data.get("title") or "Video", "url": url,
+                        "id": data.get("id"), "artist": data.get("artist") or
+                        data.get("channel") or data.get("uploader")}]
     _ENTRY_CACHE[url] = entries
     return entries
 
@@ -173,6 +187,8 @@ class Mpc:
         self._rid = 0
         self._lock = threading.Lock()
         self._events = queue.Queue()
+        self._state_lock = threading.Lock()
+        self._state = {}
         self._buf = b""
         self._k32 = None
         self.connected = False
@@ -193,6 +209,11 @@ class Mpc:
             wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
             wintypes.LPDWORD, ctypes.c_void_p,
         ]
+        k32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, wintypes.LPDWORD,
+            wintypes.LPDWORD, wintypes.LPDWORD,
+        ]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
         return k32
 
     def connect(self, timeout=12.0):
@@ -216,18 +237,32 @@ class Mpc:
 
     def _reader(self):
         try:
-            while True:
-                buf = ctypes.create_string_buffer(16384)
-                read = wintypes.DWORD(0)
-                if not self._k32.ReadFile(self._h, buf, 16384, ctypes.byref(read), None):
-                    break
-                if read.value == 0:
-                    break
+            buf = ctypes.create_string_buffer(16384)
+            while self.connected:
+                read, available = wintypes.DWORD(0), wintypes.DWORD(0)
+                # Do not leave a synchronous read pending on the handle used for writes.
+                with self._lock:
+                    if not self._h or not self._k32.PeekNamedPipe(
+                        self._h, None, 0, None, ctypes.byref(available), None
+                    ):
+                        break
+                    if available.value and not self._k32.ReadFile(
+                        self._h, buf, min(len(buf), available.value), ctypes.byref(read), None
+                    ):
+                        break
+                if not read.value:
+                    time.sleep(0.03)
+                    continue
                 self._buf += buf.raw[: read.value]
                 while b"\n" in self._buf:
                     line, self._buf = self._buf.split(b"\n", 1)
                     try:
-                        self._events.put(json.loads(line.decode("utf-8", "replace")))
+                        message = json.loads(line.decode("utf-8", "replace"))
+                        if message.get("event") == "property-change":
+                            with self._state_lock:
+                                self._state[message["name"]] = message.get("data")
+                        elif message.get("request_id"):
+                            self._events.put(message)
                     except Exception:
                         pass
                 if len(self._buf) > 200000:
@@ -282,6 +317,15 @@ class Mpc:
                 return False
             return bool(ok)
 
+    def watch_playback(self):
+        for index, name in enumerate(("playlist-pos", "time-pos", "duration",
+                                       "seekable", "pause", "media-title")):
+            self.send(["observe_property", index, name])
+
+    def snapshot(self):
+        with self._state_lock:
+            return self._state.copy()
+
     def get_playlist(self):
         res = self.cmd(["get_property", "playlist"])
         if not res or (res[1] is not None and res[1] != "success"):
@@ -297,15 +341,56 @@ class Mpc:
 
     def close(self):
         self.connected = False
-        if self._h is not None:
-            try:
-                ctypes.windll.kernel32.CloseHandle(self._h)
-            except Exception:
-                pass
-            self._h = None
+        with self._lock:
+            if self._h is not None:
+                self._k32.CloseHandle(self._h)
+                self._h = None
 
 
 # --- app ------------------------------------------------------------------
+class SeekBar(tk.Canvas):
+    """Small audio timeline. The parent binds pointer and keyboard seeking."""
+
+    def __init__(self, parent):
+        super().__init__(parent, height=20, bg=parent["bg"], highlightthickness=0,
+                         takefocus=True)
+        self._position = 0
+        self._maximum = 1
+        self.bind("<Configure>", lambda event: self._draw())
+        self.bind("<FocusIn>", lambda event: self._draw())
+        self.bind("<FocusOut>", lambda event: self._draw())
+
+    def set_range(self, maximum, enabled):
+        self._maximum = maximum
+        self.configure(state="normal" if enabled else "disabled",
+                       cursor="hand2" if enabled else "")
+        self._draw()
+
+    def endpoints(self):
+        return 8, max(9, self.winfo_width() - 8)
+
+    def get(self):
+        return self._position
+
+    def set(self, value):
+        self._position = value
+        self._draw()
+
+    def _draw(self):
+        self.delete("timeline")
+        left, right = self.endpoints()
+        center = 10
+        ratio = max(0, min(1, self._position / self._maximum))
+        pos = left + (right - left) * ratio
+        self.create_line(left, center, right, center, width=4, fill="#26364e",
+                         capstyle="round", tags="timeline")
+        if str(self["state"]) == "normal":
+            self.create_line(left, center, pos, center, width=4, fill=ACC,
+                             capstyle="round", tags="timeline")
+            self.create_oval(pos-5, center-5, pos+5, center+5, fill=ACC,
+                             outline=FG if self.focus_get() == self else ACC, tags="timeline")
+
+
 class PlayerApp:
     def __init__(self, root):
         self.root = root
@@ -318,6 +403,11 @@ class PlayerApp:
         self._gen = 0
         self._play_gen = 0
         self._polling = False
+        self._track_pos = None
+        self._duration = 0
+        self._seekable = self._dragging = False
+        self._seek_pending_until = 0
+        self._cover_image = None
         self._ipc_jobs = queue.Queue()
         threading.Thread(target=self._ipc_worker, daemon=True).start()
         self.audio = tk.BooleanVar(value=True)
@@ -327,8 +417,9 @@ class PlayerApp:
 
         root.title("YouTube Player")
         root.configure(bg=BG)
-        root.geometry("780x600")
-        root.minsize(640, 520)
+        root.geometry("900x635")
+        root.minsize(740, 550)
+        root.protocol("WM_DELETE_WINDOW", self._close)
 
         self._build_ui()
         self.refresh_list()
@@ -338,114 +429,281 @@ class PlayerApp:
 
     # --- UI ---------------------------------------------------------------
     def _build_ui(self):
-        # input row
+        def label(parent, text="", size=10, color=FG, bold=False, **kwargs):
+            return tk.Label(parent, text=text, bg=parent["bg"], fg=color,
+                            font=("Segoe UI", size, "bold" if bold else "normal"), **kwargs)
+
+        def button(parent, text, command, primary=False):
+            return tk.Button(parent, text=text, command=command, bg=ACC if primary else BG2,
+                             fg="#061321" if primary else FG, disabledforeground=MUT,
+                             activebackground="#83ddf7" if primary else "#263952",
+                             activeforeground="#061321" if primary else FG, relief="flat",
+                             bd=0, padx=11, pady=5, cursor="hand2",
+                             font=("Segoe UI", 11, "bold" if primary else "normal"))
+
+        def toggle(parent, text, var, command=None):
+            return tk.Checkbutton(parent, text=text, variable=var, command=command,
+                                  bg=parent["bg"], fg=MUT, activebackground=parent["bg"],
+                                  activeforeground=FG, selectcolor=BG2, font=("Segoe UI", 9),
+                                  cursor="hand2")
+
+        def list_panel(parent):
+            box = tk.Listbox(parent, bg=BG2, fg=FG, selectbackground="#203653",
+                             selectforeground="white", exportselection=False, relief="flat",
+                             font=("Segoe UI", 10), activestyle="none", highlightthickness=0,
+                             bd=0, height=5)
+            scroll = ttk.Scrollbar(parent, orient="vertical", command=box.yview)
+            box.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right", fill="y")
+            box.pack(side="left", fill="both", expand=True)
+            return box
+
         top = tk.Frame(self.root, bg=BG)
-        top.pack(fill="x", padx=14, pady=(14, 2))
-        self.entry = tk.Entry(
-            top, bg=BG2, fg=FG, insertbackground=FG, relief="flat",
-            font=("Segoe UI", 11),
-        )
+        top.pack(fill="x", padx=16, pady=(12, 8))
+        label(top, "YouTube Radio", 14, bold=True).pack(anchor="w", pady=(0, 5))
+        search = tk.Frame(top, bg=BG)
+        search.pack(fill="x")
+        self.entry = tk.Entry(search, bg=BG2, fg=FG, insertbackground=FG,
+                              relief="flat", font=("Segoe UI", 11))
         self.entry.pack(side="left", fill="x", expand=True, ipady=6)
         self.entry.bind("<Return>", lambda e: self.start_radio())
-        btn = tk.Button(
-            top, text="\u25b6 Radio", command=self.start_radio, bg=ACC, fg="white",
-            relief="flat", font=("Segoe UI", 10, "bold"), padx=16, cursor="hand2",
-            activebackground="#ff8a3d", activeforeground="white",
-        )
-        btn.pack(side="left", padx=(8, 0))
+        button(search, "Radio", self.start_radio, True).pack(side="left", padx=(8, 0))
 
-        hint = tk.Label(
-            self.root, bg=BG, fg=MUT, font=("Segoe UI", 9), anchor="w",
-            text="Enter a song or artist and click Radio, or paste a YouTube link.",
-        )
-        hint.pack(fill="x", padx=14, pady=(0, 8))
+        card = tk.Frame(self.root, bg="#0b1322", highlightbackground="#27364c",
+                        highlightthickness=1)
+        card.pack(fill="both", expand=True, padx=16)
+        card.grid_columnconfigure(0, weight=3, minsize=390)
+        card.grid_columnconfigure(2, weight=2, minsize=200)
+        card.grid_rowconfigure(0, weight=1)
 
-        # two panes: library | now playing
-        mid = tk.Frame(self.root, bg=BG)
-        mid.pack(fill="both", expand=True, padx=14)
+        player = tk.Frame(card, bg="#0b1322")
+        player.grid(row=0, column=0, sticky="nsew", padx=16, pady=14)
+        player_head = tk.Frame(player, bg=player["bg"])
+        player_head.pack(fill="x")
+        label(player_head, "NOW PLAYING", 9, ACC, True).pack(side="left")
+        self.volume = tk.DoubleVar(value=100)
+        ttk.Scale(player_head, from_=0, to=100, variable=self.volume, length=75,
+                  command=self._on_volume).pack(side="right")
+        label(player_head, "Volume", 8, MUT).pack(side="right", padx=(0, 5))
+        info = tk.Frame(player, bg=player["bg"])
+        info.pack(fill="x", pady=(9, 13))
+        cover = tk.Frame(info, bg=BG2, width=104, height=104)
+        cover.pack(side="left")
+        cover.pack_propagate(False)
+        self.cover = label(cover, "\u266b", 32, ACC)
+        self.cover.configure(bg=BG2)
+        self.cover.pack(fill="both", expand=True)
+        track = tk.Frame(info, bg=player["bg"])
+        track.pack(side="left", fill="both", expand=True, padx=(13, 0))
+        self.track_title = label(track, "Nothing playing", 18, bold=True,
+                                 anchor="w", justify="left", wraplength=245)
+        self.track_title.pack(anchor="w")
+        self.track_detail = label(track, "Search for a song or pick a playlist", 10, MUT,
+                                  anchor="w", justify="left", wraplength=245)
+        self.track_detail.pack(anchor="w", pady=(3, 0))
+        self.mode_badge = label(track, "AUDIO ONLY", 8, ACC, True)
+        self.mode_badge.pack(anchor="w", pady=(7, 0))
+        track.bind("<Configure>", lambda e: (
+            self.track_title.configure(wraplength=max(100, e.width - 4)),
+            self.track_detail.configure(wraplength=max(100, e.width - 4))))
 
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure(
-            "YT.Vertical.TScrollbar", background=BG2, troughcolor=BG,
-            bordercolor=BG, arrowcolor=MUT, lightcolor=BG2, darkcolor=BG2,
-        )
+        self.seek = SeekBar(player)
+        self.seek.set_range(1, False)
+        self.seek.pack(fill="x")
+        self.seek.bind("<ButtonPress-1>", self._seek_press)
+        self.seek.bind("<B1-Motion>", self._seek_drag)
+        self.seek.bind("<ButtonRelease-1>", self._seek_release)
+        self.seek.bind("<Left>", lambda e: self._seek_step(-5))
+        self.seek.bind("<Right>", lambda e: self._seek_step(5))
+        timing = tk.Frame(player, bg=player["bg"])
+        timing.pack(fill="x", pady=(3, 8))
+        self.elapsed = label(timing, "0:00", 9, MUT)
+        self.elapsed.pack(side="left")
+        self.duration = label(timing, "–:––", 9, MUT)
+        self.duration.pack(side="right")
 
-        lib = tk.LabelFrame(
-            mid, text=" Library ", bg=BG, fg=MUT, font=("Segoe UI", 9),
-            bd=0, highlightthickness=0,
-        )
-        lib.pack(side="left", fill="both", expand=True, padx=(0, 4))
-        self.listbox = tk.Listbox(
-            lib, bg=BG2, fg=FG, selectbackground=ACC, selectforeground="white",
-            relief="flat", font=("Segoe UI", 10), activestyle="none",
-            highlightthickness=0, bd=0,
-        )
-        sb = ttk.Scrollbar(lib, orient="vertical", command=self.listbox.yview,
-                           style="YT.Vertical.TScrollbar")
-        self.listbox.configure(yscrollcommand=sb.set)
-        self.listbox.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
-        sb.pack(side="right", fill="y", pady=6, padx=(0, 6))
-        self.listbox.bind("<Double-Button-1>", lambda e: self.play_selected())
+        controls = tk.Frame(player, bg=player["bg"])
+        controls.pack(pady=(0, 8))
+        for caption, cmd in (("Prev", self.prev_track), ("Play", self._play_pause),
+                             ("Next", self.next_track), ("Stop", self.stop)):
+            control = button(controls, caption, cmd, caption == "Play")
+            control.pack(side="left", padx=3)
+            if caption == "Play":
+                self.pause_btn = control
 
-        np = tk.LabelFrame(
-            mid, text=" Now Playing ", bg=BG, fg=MUT, font=("Segoe UI", 9),
-            bd=0, highlightthickness=0,
-        )
-        np.pack(side="left", fill="both", expand=True, padx=(4, 0))
-        self.npbox = tk.Listbox(
-            np, bg=BG2, fg=FG, selectbackground="#3b4a5c",
-            selectforeground="white", relief="flat", font=("Segoe UI", 9),
-            activestyle="none", highlightthickness=0, bd=0,
-        )
-        sb2 = ttk.Scrollbar(np, orient="vertical", command=self.npbox.yview,
-                            style="YT.Vertical.TScrollbar")
-        self.npbox.configure(yscrollcommand=sb2.set)
-        self.npbox.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
-        sb2.pack(side="right", fill="y", pady=6, padx=(0, 6))
+        options = tk.Frame(player, bg=player["bg"])
+        options.pack(fill="x", pady=(0, 2))
+        toggle(options, "Shuffle", self.shuffle, self._on_shuffle_toggle).pack(side="left")
+        toggle(options, "Repeat", self.loop, self._on_loop_toggle).pack(side="left")
+        self.video = tk.BooleanVar(value=False)
+        toggle(options, "Video next play", self.video, self._on_video_toggle).pack(side="left")
+        self.speed = tk.StringVar(value="1.0×")
+        speeds = ttk.Combobox(options, textvariable=self.speed, width=5, state="readonly",
+                              values=("0.75×", "1.0×", "1.25×", "1.5×", "2.0×"))
+        speeds.pack(side="right")
+        speeds.bind("<<ComboboxSelected>>", self._on_speed)
+
+        tk.Frame(card, bg="#27364c", width=1).grid(row=0, column=1, sticky="ns")
+        sidebar = tk.Frame(card, bg=player["bg"])
+        sidebar.grid(row=0, column=2, sticky="nsew", padx=12, pady=14)
+        queue_head = tk.Frame(sidebar, bg=sidebar["bg"])
+        queue_head.pack(fill="x", pady=(0, 8))
+        label(queue_head, "Up Next", 12, bold=True).pack(side="left")
+        self.queue_count = label(queue_head, "0 tracks", 9, MUT)
+        self.queue_count.pack(side="right")
+        tracks = tk.Frame(sidebar, bg=sidebar["bg"])
+        tracks.pack(fill="both", expand=True)
+        self.npbox = list_panel(tracks)
         self.npbox.bind("<Double-Button-1>", lambda e: self._on_np_dblclick())
+        self.npbox.bind("<Return>", lambda e: self._on_np_dblclick())
 
-        # controls
-        ctl = tk.Frame(self.root, bg=BG)
-        ctl.pack(fill="x", padx=14, pady=(8, 2))
+        library = tk.Frame(self.root, bg=BG)
+        library.pack(fill="both", padx=16, pady=(8, 0))
+        lib_head = tk.Frame(library, bg=BG)
+        lib_head.pack(fill="x", pady=(0, 4))
+        label(lib_head, "Library", 11, bold=True).pack(side="left")
+        for caption, cmd in (("Open in browser", self.open_browser),
+                             ("Remove", self.remove_selected), ("Play selected", self.play_selected)):
+            button(lib_head, caption, cmd).pack(side="right", padx=(4, 0))
+        lib_list = tk.Frame(library, bg=BG, height=90)
+        lib_list.pack(fill="both")
+        lib_list.pack_propagate(False)
+        self.listbox = list_panel(lib_list)
+        self.listbox.bind("<Double-Button-1>", lambda e: self.play_selected())
+        self.listbox.bind("<Return>", lambda e: self.play_selected())
 
-        def mk_btn(text, cmd, w):
-            return tk.Button(
-                ctl, text=text, command=cmd, bg=BG2, fg=FG,
-                activebackground=ACC, activeforeground="white", relief="flat",
-                width=w, font=("Segoe UI", 10), cursor="hand2",
-            )
+        self.status = label(self.root, "", 9, MUT, anchor="w")
+        self.status.pack(fill="x", padx=16, pady=(4, 10))
+        self._update_np_list()
 
-        mk_btn("\u25b6 Play", self.play_selected, 7).pack(side="left", padx=(0, 4))
-        self.pause_btn = mk_btn("\u23f8 Pause", self.toggle_pause, 7)
-        self.pause_btn.pack(side="left", padx=4)
-        mk_btn("\u23ee Prev", self.prev_track, 7).pack(side="left", padx=4)
-        mk_btn("\u23ed Next", self.next_track, 7).pack(side="left", padx=4)
-        mk_btn("\u23f9 Stop", self.stop, 7).pack(side="left", padx=4)
-        mk_btn("\u274c Remove", self.remove_selected, 7).pack(side="left", padx=4)
-        mk_btn("\U0001f310 Browser", self.open_browser, 8).pack(side="left", padx=4)
+    @staticmethod
+    def _clock(seconds):
+        seconds = max(0, int(seconds))
+        h, rest = divmod(seconds, 3600)
+        m, s = divmod(rest, 60)
+        return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
 
-        tk.Checkbutton(
-            ctl, text="\U0001f3b5 Audio", variable=self.audio, bg=BG, fg=FG,
-            selectcolor=BG2, activebackground=BG, activeforeground=FG,
-            font=("Segoe UI", 9), cursor="hand2",
-        ).pack(side="right", padx=2)
-        tk.Checkbutton(
-            ctl, text="\u21ba Repeat", variable=self.loop, bg=BG, fg=FG,
-            selectcolor=BG2, activebackground=BG, activeforeground=FG,
-            font=("Segoe UI", 9), cursor="hand2", command=self._on_loop_toggle,
-        ).pack(side="right", padx=2)
-        tk.Checkbutton(
-            ctl, text="\U0001f500 Shuffle", variable=self.shuffle, bg=BG, fg=FG,
-            selectcolor=BG2, activebackground=BG, activeforeground=FG,
-            font=("Segoe UI", 9), cursor="hand2",
-        ).pack(side="right", padx=2)
+    def _seek_press(self, event):
+        if self._seekable:
+            self.seek.focus_set()
+            self._dragging = True
+            self._seek_drag(event)
+        return "break"
 
-        # status
-        self.status = tk.Label(
-            self.root, bg=BG, fg=MUT, anchor="w", font=("Segoe UI", 9),
-        )
-        self.status.pack(fill="x", padx=14, pady=(2, 12))
+    def _seek_drag(self, event):
+        if self._dragging and self._seekable:
+            left, right = self.seek.endpoints()
+            fraction = min(1, max(0, (event.x - left) / max(1, right - left)))
+            self.seek.set(fraction * self._duration)
+            self.elapsed.config(text=self._clock(self.seek.get()))
+        return "break"
+
+    def _seek_release(self, event):
+        if self._dragging and self._seekable:
+            self._seek_drag(event)
+            self._seek_to(self.seek.get())
+        self._dragging = False
+        return "break"
+
+    def _seek_step(self, offset):
+        if self._seekable:
+            self._seek_to(max(0, min(self._duration, self.seek.get() + offset)))
+        return "break"
+
+    def _seek_to(self, seconds):
+        self.seek.set(seconds)
+        self.elapsed.config(text=self._clock(seconds))
+        self._seek_pending_until = time.monotonic() + 0.65
+        self._ipc(lambda m: m.send(["seek", seconds, "absolute+exact"]))
+
+    def _play_pause(self):
+        if self.proc is None:
+            self.play_selected()
+        else:
+            self.toggle_pause()
+
+    def _on_volume(self, value):
+        volume = float(value)
+        self._ipc(lambda m: m.send(["set_property", "volume", volume]))
+
+    def _on_speed(self, event=None):
+        speed = float(self.speed.get().rstrip("×"))
+        self._ipc(lambda m: m.send(["set_property", "speed", speed]))
+
+    def _on_video_toggle(self):
+        self.audio.set(not self.video.get())
+        if self.proc is not None:
+            self._set_status("Video setting applies the next time you start a playlist.")
+
+    def _on_shuffle_toggle(self):
+        self._set_status("Shuffle setting applies the next time you start a playlist.")
+
+    def _load_cover(self, gen, pos, video_id):
+        if Image is None or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
+            return
+        try:
+            request = urllib.request.Request(f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
+            with urllib.request.urlopen(request, timeout=4) as response:
+                data = response.read(512 * 1024 + 1)
+            if len(data) <= 512 * 1024:
+                with Image.open(io.BytesIO(data)) as img:
+                    if img.width <= 1920 and img.height <= 1080:
+                        cover = ImageOps.fit(img.convert("RGB"), (104, 104))
+                        self.msg_q.put(("cover", (gen, pos, cover)))
+        except (OSError, ValueError):
+            pass
+
+    def _show_track(self, pos, state):
+        if not isinstance(pos, int) or not 0 <= pos < len(self.now_playing):
+            return
+        track = self.now_playing[pos]
+        if self._track_pos != pos:
+            self._track_pos = pos
+            self._seek_pending_until = 0
+            self._dragging = False
+            self._cover_image = None
+            self.cover.config(image="", text="\u266b")
+            self._update_np_list()
+            self.npbox.selection_clear(0, "end")
+            self.npbox.selection_set(pos)
+            self.npbox.see(pos)
+            generation = self._gen
+            self._bg(lambda: self._load_cover(generation, pos, track.get("id")))
+        title = track.get("title") or state.get("media-title") or f"Track {pos+1}"
+        self.track_title.config(text=title if len(title) <= 110 else title[:107] + "...")
+        self.track_detail.config(text=track.get("artist") or f"Track {pos+1} of {len(self.now_playing)}")
+
+    def _sync_player(self, state):
+        self._show_track(state.get("playlist-pos"), state)
+        self.paused = bool(state.get("pause"))
+        self.pause_btn.config(text="Play" if self.paused else "Pause")
+        duration, elapsed = state.get("duration"), state.get("time-pos")
+        available = isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0
+        self._duration = duration if available else 0
+        self._seekable = bool(available and state.get("seekable"))
+        self.duration.config(text=self._clock(duration) if available else "–:––")
+        if not self._dragging and time.monotonic() >= self._seek_pending_until:
+            position = elapsed if isinstance(elapsed, (int, float)) and math.isfinite(elapsed) else 0
+            self.seek.set_range(self._duration or 1, self._seekable)
+            self.seek.set(min(self._duration, position))
+            self.elapsed.config(text=self._clock(position))
+
+    def _reset_player(self):
+        self._duration = 0
+        self._seekable = self._dragging = False
+        self._seek_pending_until = 0
+        self._track_pos = None
+        self._cover_image = None
+        self.cover.config(image="", text="\u266b")
+        self.track_title.config(text="Nothing playing")
+        self.track_detail.config(text="Search for a song or pick a playlist")
+        self.seek.set_range(1, False)
+        self.seek.set(0)
+        self.elapsed.config(text="0:00")
+        self.duration.config(text="–:––")
+        self.pause_btn.config(text="Play")
+        self._update_np_list()
+
 
     # --- library ----------------------------------------------------------
     def refresh_list(self):
@@ -514,7 +772,7 @@ class PlayerApp:
 
     def _prepare_play(self, url, name, gen, shuffle):
         try:
-            entries = playlist_entries(url)
+            entries = list(playlist_entries(url))
             if shuffle:
                 random.shuffle(entries)
             if gen == self._play_gen:
@@ -540,7 +798,9 @@ class PlayerApp:
         extra = os.environ.get("YT_TEST_ARGS", "")
         if extra:
             cmd += extra.split()
-        pipe = f"ytplayer{os.getpid()}"
+        self.mode_badge.config(text="AUDIO ONLY" if self.audio.get() else "VIDEO ON")
+        cmd += [f"--speed={float(self.speed.get().rstrip('×'))}", f"--volume={self.volume.get()}"]
+        pipe = f"ytplayer{os.getpid()}-{uuid.uuid4().hex}"
         cmd += [
             f"--input-ipc-server={pipe}",
             f"--playlist={m3u}",
@@ -562,7 +822,7 @@ class PlayerApp:
             return
         self.stopping = False
         self.paused = False
-        self.pause_btn.config(text="\u23f8 Pause")
+        self.pause_btn.config(text="Pause")
         self._update_np_list()
         self._set_status(f"Playing: {name} ({len(entries)} tracks)")
         threading.Thread(target=self._connect_ipc, args=(pipe, gen), daemon=True).start()
@@ -573,8 +833,9 @@ class PlayerApp:
         mpc = Mpc(pipe)
         ok = mpc.connect(timeout=12)
         if ok and gen == self._gen and not self.stopping:
+            mpc.watch_playback()
             self.mpc = mpc
-        elif not ok:
+        elif not ok and gen == self._gen and not self.stopping:
             self.msg_q.put((
                 "status",
                 "Playback is still running, but track controls are unavailable.",
@@ -583,15 +844,11 @@ class PlayerApp:
             mpc.close()
 
     def _on_loop_toggle(self):
-        self._ipc(lambda m: m and m.connected and m.send(
-            ["set_property", "loop-playlist", "inf" if self.loop.get() else "no"]))
+        mode = "inf" if self.loop.get() else "no"
+        self._ipc(lambda m: m.send(["set_property", "loop-playlist", mode]))
 
     def toggle_pause(self):
-        if not (self.mpc and self.mpc.connected) or self.proc is None:
-            return
-        self.paused = not self.paused
-        self._ipc(lambda m: m and m.connected and m.send(["set_property", "pause", self.paused]))
-        self.pause_btn.config(text="\u25b6 Resume" if self.paused else "\u23f8 Pause")
+        self._ipc(lambda m: m.send(["cycle", "pause"]))
 
     def prev_track(self):
         self._ipc(lambda m: m and m.connected and m.send(["playlist-prev"]))
@@ -624,7 +881,9 @@ class PlayerApp:
                 traceback.print_exc()
 
     def _ipc(self, job):
-        self._ipc_jobs.put(lambda: job(self.mpc))
+        mpc, gen = self.mpc, self._gen
+        if mpc and mpc.connected:
+            self._ipc_jobs.put(lambda: job(mpc) if gen == self._gen and mpc.connected else None)
 
     def stop(self):
         self.stopping = True
@@ -643,10 +902,14 @@ class PlayerApp:
         if mpc is not None:
             mpc.close()
         self.paused = False
-        self.pause_btn.config(text="\u23f8 Pause")
         self.now_playing = []
-        self._update_np_list()
+        self._reset_player()
         self._set_status("Stopped.")
+
+    def _close(self):
+        self.stop()
+        self._ipc_jobs.put(None)
+        self.root.destroy()
 
     def remove_selected(self):
         sel = self.listbox.curselection()
@@ -676,48 +939,42 @@ class PlayerApp:
 
     # --- now playing list / poll -----------------------------------------
     def _update_np_list(self):
+        self.queue_count.config(text=f"{len(self.now_playing)} tracks")
         self.npbox.delete(0, "end")
         if not self.now_playing:
-            self.npbox.insert("end", "  (Nothing playing. Choose a library entry and click Play.)")
-        for i, e in enumerate(self.now_playing):
-            self.npbox.insert("end", f"{i+1}. {e['title']}")
+            self.npbox.insert("end", "  No tracks queued")
+        for i, track in enumerate(self.now_playing):
+            active = i == self._track_pos
+            prefix = "▶" if active else f"{i+1}."
+            self.npbox.insert("end", f"{prefix}  {track['title']}")
+            if active:
+                self.npbox.itemconfig(i, foreground=ACC)
 
     def _schedule_poll(self):
         if not self._polling:
             self._polling = True
-            self.root.after(3000, self._poll)
+            self.root.after(250, self._poll)
 
     def _poll(self):
         self._polling = False
-        try:
-            if not self.root.winfo_exists():
-                return
-        except Exception:
-            return
         if self.stopping or self.proc is None:
             return
         if self.proc.poll() is not None:
             self._playback_ended()
             return
         if self.mpc and self.mpc.connected:
-            if self._ipc_jobs.qsize() <= 2:
-                self._ipc(self._request_pos)
+            self._sync_player(self.mpc.snapshot())
         self._schedule_poll()
 
-    def _request_pos(self, m):
-        if not m or not m.connected:
-            return
-        res = m.cmd(["get_property", "playlist-pos"])
-        if res and (res[1] is None or res[1] == "success") and isinstance(res[0], int):
-            self.msg_q.put(("posinfo", res[0]))
-
     def _playback_ended(self):
+        self._gen += 1
         self.proc = None
-        self.mpc = None
+        mpc, self.mpc = self.mpc, None
+        if mpc:
+            mpc.close()
         self.now_playing = []
-        self._update_np_list()
         self.paused = False
-        self.pause_btn.config(text="\u23f8 Pause")
+        self._reset_player()
         self._set_status("Playback finished.")
 
     # --- mpv reader / queue ----------------------------------------------
@@ -733,13 +990,13 @@ class PlayerApp:
                 line = line.strip()
                 if line.startswith("now-playing:"):
                     title = line[len("now-playing:"):].strip()
-                    self.msg_q.put(("status", "Playing: " + title))
+                    self.msg_q.put(("play_status", (gen, "Playing: " + title)))
             if debug_f is not None:
                 debug_f.close()
         except Exception:
             pass
         if gen == self._gen:
-            self.msg_q.put(("proc_done", None))
+            self.msg_q.put(("proc_done", gen))
 
     def _drain(self):
         try:
@@ -755,18 +1012,19 @@ class PlayerApp:
                     entries, name, gen = payload
                     if gen == self._play_gen:
                         self._launch_play(entries, name)
-                elif kind == "posinfo":
-                    pos = payload
-                    if pos is not None and self.now_playing and 0 <= pos < len(self.now_playing):
-                        title = self.now_playing[pos].get("title") or f"Track {pos+1}"
-                        self._set_status(f"Playing: {title} ({pos+1}/{len(self.now_playing)})")
-                        self.npbox.selection_clear(0, "end")
-                        self.npbox.selection_set(pos)
-                        self.npbox.see(pos)
+                elif kind == "cover":
+                    gen, pos, cover = payload
+                    if gen == self._gen and pos == self._track_pos:
+                        self._cover_image = ImageTk.PhotoImage(cover)
+                        self.cover.config(image=self._cover_image, text="")
+                elif kind == "play_status":
+                    gen, status = payload
+                    if gen == self._gen:
+                        self._set_status(status)
                 elif kind == "error":
                     self._set_status("\u26a0 " + payload)
                 elif kind == "proc_done":
-                    if not self.stopping:
+                    if not self.stopping and payload == self._gen:
                         self._playback_ended()
         except queue.Empty:
             pass

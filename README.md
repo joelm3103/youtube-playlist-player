@@ -86,3 +86,10 @@ YouTube Player.bat  ← launcher (copy to Desktop)
 ## License
 
 MIT © 2026 Yafi Alhakim
+
+## Player controls
+
+Start Radio with a song, artist, or YouTube link. The timeline shows elapsed time
+and duration; click or drag to seek, or use the arrow keys when the timeline is
+focused. Double-click a track in Up Next to play it. Audio-only is the default.
+Enable **Video next play** before starting a playlist if you want mpv video.
